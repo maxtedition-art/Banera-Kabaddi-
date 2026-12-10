@@ -397,4 +397,209 @@ class TeamIn(BaseModel):
     captain: str = ""
 
 class PlayerIn(BaseModel):
-    name: s
+    name: str = Field(min_length=2, max_length=60)
+    team_id: int
+    jersey: str = ""
+    role: str = "All-rounder"
+
+class MatchIn(BaseModel):
+    team_a: int
+    team_b: int
+    start_time: str = "To be announced"
+
+class EventIn(BaseModel):
+    match_id: int
+    team_id: int
+    event_type: str
+    points: int = Field(ge=1, le=10)
+    player_id: int | None = None
+    note: str = ""
+
+class ManualIn(BaseModel):
+    match_id: int
+    team_id: int
+    points: int = Field(ge=-20, le=20)
+    reason: str
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard():
+    return HTMLResponse(DASHBOARD_HTML)
+
+@app.get("/api/overview")
+def overview():
+    with closing(db()) as c:
+        teams = c.execute("SELECT COUNT(*) n FROM teams").fetchone()["n"]
+        players = c.execute("SELECT COUNT(*) n FROM players").fetchone()["n"]
+        live = c.execute("SELECT COUNT(*) n FROM matches WHERE status='live'").fetchone()["n"]
+        matches = c.execute("SELECT COUNT(*) n FROM matches").fetchone()["n"]
+        ms = c.execute("""
+          SELECT m.*,a.name AS a,b.name AS b FROM matches m
+          JOIN teams a ON a.id=m.team_a JOIN teams b ON b.id=m.team_b
+          ORDER BY CASE m.status WHEN 'live' THEN 0 WHEN 'scheduled' THEN 1 ELSE 2 END, m.id DESC LIMIT 20
+        """).fetchall()
+        ts = c.execute("SELECT * FROM teams ORDER BY name").fetchall()
+        ps = c.execute("SELECT p.*,t.name AS team FROM players p JOIN teams t ON t.id=p.team_id ORDER BY p.name").fetchall()
+    return {"club":"Shree Krishna Club Banera Kabaddi Tournament",
+            "counts":{"teams":teams,"players":players,"live_matches":live,"matches":matches},
+            "matches":[dict(x) for x in ms],"teams":[dict(x) for x in ts],
+            "players":[dict(x) for x in ps],"standings":standings(),"leaderboard":player_stats()[:10]}
+
+@app.post("/api/teams")
+def api_team(item: TeamIn, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    try:
+        with closing(db()) as c:
+            cur = c.execute("INSERT INTO teams(name,captain,created_at) VALUES(?,?,?)", (item.name, item.captain, now()))
+            c.commit()
+        return {"ok":True,"team_id":cur.lastrowid}
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=400, detail="Team name already exists")
+
+@app.post("/api/players")
+def api_player(item: PlayerIn, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    if not team_row(item.team_id):
+        raise HTTPException(status_code=400, detail="Team not found")
+    with closing(db()) as c:
+        cur = c.execute("INSERT INTO players(name,team_id,jersey,role) VALUES(?,?,?,?)",
+                        (item.name,item.team_id,item.jersey,item.role))
+        c.commit()
+    return {"ok":True,"player_id":cur.lastrowid}
+
+@app.post("/api/matches")
+def api_match(item: MatchIn, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    if item.team_a == item.team_b or not team_row(item.team_a) or not team_row(item.team_b):
+        raise HTTPException(status_code=400, detail="Choose two different valid teams")
+    with closing(db()) as c:
+        cur = c.execute("INSERT INTO matches(team_a,team_b,start_time,created_at) VALUES(?,?,?,?)",
+                        (item.team_a,item.team_b,item.start_time,now()))
+        c.commit()
+    return {"ok":True,"match_id":cur.lastrowid}
+
+@app.post("/api/matches/{match_id}/start")
+def api_start(match_id: int, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    with closing(db()) as c:
+        cur = c.execute("UPDATE matches SET status='live' WHERE id=? AND status='scheduled'", (match_id,))
+        c.commit()
+    if not cur.rowcount: raise HTTPException(status_code=400, detail="Match not found or not scheduled")
+    return {"ok":True}
+
+@app.post("/api/events")
+def api_event(item: EventIn, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    allowed = {"raid","bonus","tackle","super_tackle","super_raid","all_out","other"}
+    if item.event_type not in allowed: raise HTTPException(status_code=400, detail="Invalid event type")
+    try:
+        add_event(item.match_id,item.team_id,item.event_type,item.points,item.player_id,item.note)
+    except ValueError as e: raise HTTPException(status_code=400, detail=str(e))
+    return {"ok":True,"score":match_score(item.match_id)}
+
+@app.post("/api/manual-score")
+def api_manual(item: ManualIn, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    try: adjust_score(item.match_id,item.team_id,item.points,item.reason)
+    except ValueError as e: raise HTTPException(status_code=400, detail=str(e))
+    return {"ok":True,"score":match_score(item.match_id)}
+
+@app.post("/api/matches/{match_id}/finish")
+def api_finish(match_id: int, x_admin_token: str = Header(default="")):
+    require_admin(x_admin_token)
+    m = match_row(match_id)
+    if not m or m["status"] != "live": raise HTTPException(status_code=400, detail="Live match not found")
+    winner = m["team_a"] if m["score_a"] > m["score_b"] else m["team_b"] if m["score_b"] > m["score_a"] else None
+    with closing(db()) as c:
+        c.execute("UPDATE matches SET status='completed',winner=? WHERE id=?", (winner,match_id))
+        c.commit()
+    return {"ok":True,"score":match_score(match_id)}
+
+DASHBOARD_HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shree Krishna Club | Kabaddi</title>
+<style>
+:root{--bg:#0b1020;--panel:#151d33;--gold:#e8b84e;--muted:#aab4cc;--line:#293653}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(140deg,#0b1020,#111a31);color:#f7f8fc;font:15px system-ui}
+header{padding:26px 5%;background:#111a2dcc;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}
+h1{margin:0;color:var(--gold);font-size:clamp(22px,4vw,34px)}header p{margin:5px 0 0;color:var(--muted)}
+main{max-width:1200px;margin:auto;padding:24px 5%}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;margin-bottom:16px}
+.stat{font-size:30px;font-weight:800;color:var(--gold)}.muted{color:var(--muted)}h2{font-size:18px;margin:0 0 14px;color:var(--gold)}
+button{background:var(--gold);color:#171717;border:0;border-radius:9px;padding:10px 14px;font-weight:700;cursor:pointer}
+input,select{width:100%;padding:10px;border-radius:8px;border:1px solid var(--line);background:#0d1528;color:white;margin:5px 0 10px}
+label{font-size:13px;color:var(--muted)}.forms{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;padding:9px;border-bottom:1px solid var(--line)}th{color:var(--muted)}
+.match{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--line)}
+.score{font-size:24px;font-weight:800;white-space:nowrap}.pill{font-size:11px;padding:4px 8px;border-radius:20px;background:#263b5b;color:#d8e8ff}
+.notice{color:#ffcf76;font-size:13px}.hidden{display:none}.topline{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+</style></head><body>
+<header><div><h1>SHREE KRISHNA CLUB</h1><p>BANERA KABADDI TOURNAMENT · Official Live Dashboard</p></div><div class="pill">🏆 TOURNAMENT CONTROL CENTER</div></header>
+<main>
+<div class="grid">
+ <div class="card"><div class="muted">Teams</div><div class="stat" id="teamsCount">0</div></div>
+ <div class="card"><div class="muted">Players</div><div class="stat" id="playersCount">0</div></div>
+ <div class="card"><div class="muted">Live Matches</div><div class="stat" id="liveCount">0</div></div>
+ <div class="card"><div class="muted">Total Matches</div><div class="stat" id="matchesCount">0</div></div>
+</div>
+<div class="card"><div class="topline"><h2>🔴 Live Score & Match Center</h2><span class="muted">Auto refresh: 5 sec</span></div><div id="matches">Loading…</div></div>
+<div class="forms">
+ <section class="card"><h2>🔐 Admin Access</h2><label>Admin Token (private)</label><input id="token" type="password" placeholder="Paste ADMIN_TOKEN"><p class="notice">Token kisi ke saath share na karein. Public computer par save na karein.</p></section>
+ <section class="card"><h2>➕ Register Team</h2><label>Team Name</label><input id="teamName" placeholder="Banera Warriors"><label>Captain</label><input id="captain" placeholder="Captain name"><button onclick="addTeam()">Add Team</button></section>
+ <section class="card"><h2>👤 Register Player</h2><label>Player Name</label><input id="playerName" placeholder="Player name"><label>Team</label><select id="playerTeam"></select><label>Jersey Number</label><input id="jersey" placeholder="e.g. 07"><label>Role</label><select id="role"><option>All-rounder</option><option>Raider</option><option>Defender</option></select><button onclick="addPlayer()">Add Player</button></section>
+ <section class="card"><h2>📅 Create Match</h2><label>Team A</label><select id="teamA"></select><label>Team B</label><select id="teamB"></select><label>Match time</label><input id="matchTime" placeholder="10 Dec, 5:00 PM"><button onclick="createMatch()">Create Match</button></section>
+</div>
+<div class="forms">
+ <section class="card"><h2>⚡ Match Control & Auto Scoring</h2><label>Match ID</label><input id="eventMatch" type="number" placeholder="Match ID"><label>Scoring Team</label><select id="eventTeam"></select><label>Event</label><select id="eventType"><option value="raid">Raid</option><option value="bonus">Bonus</option><option value="tackle">Tackle</option><option value="super_tackle">Super Tackle</option><option value="super_raid">Super Raid</option><option value="all_out">All Out</option><option value="other">Other</option></select><label>Points</label><input id="eventPoints" type="number" min="1" max="10" value="1"><label>Player ID (optional)</label><input id="eventPlayer" type="number" placeholder="Player ID"><label>Note (optional)</label><input id="eventNote" placeholder="Short note"><button onclick="recordEvent()">Record Event & Update Score</button></section>
+ <section class="card"><h2>🛠️ Manual Score Correction</h2><label>Match ID</label><input id="manualMatch" type="number"><label>Team</label><select id="manualTeam"></select><label>Points (+/-)</label><input id="manualPoints" type="number" min="-20" max="20"><label>Reason</label><input id="manualReason" placeholder="Referee correction"><button onclick="manualScore()">Apply Correction</button></section>
+ <section class="card"><h2>🚦 Start / Finish Match</h2><label>Match ID</label><input id="controlMatch" type="number"><button onclick="startMatch()">Start Match</button> <button onclick="finishMatch()">Finish Match</button><p class="muted">Start karne ke baad hi raid/tackle events record honge.</p></section>
+</div>
+<div class="forms">
+ <section class="card"><h2>🏆 Points Table</h2><div id="standings"></div></section>
+ <section class="card"><h2>⭐ Player Leaderboard</h2><div id="leaderboard"></div></section>
+</div>
+<div class="card"><h2>📋 Registered Players</h2><div id="players"></div></div>
+<p class="muted">Shree Krishna Club Banera Kabaddi Tournament · Local starter edition</p>
+</main>
+<script>
+let state={};
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+async function load(){
+ const r=await fetch('/api/overview');state=await r.json();
+ teamsCount.textContent=state.counts.teams;playersCount.textContent=state.counts.players;liveCount.textContent=state.counts.live_matches;matchesCount.textContent=state.counts.matches;
+ matches.innerHTML=state.matches.map(m=>`<div class="match"><div><b>${esc(m.a)} vs ${esc(m.b)}</b><div class="muted">Match #${m.id} · ${esc(m.start_time)}</div></div><div class="score">${m.score_a} – ${m.score_b}</div><span class="pill">${esc(m.status)}</span></div>`).join('')||'<p class="muted">No matches created yet.</p>';
+ const opts=state.teams.map(t=>`<option value="${t.id}">${esc(t.name)} (ID ${t.id})</option>`).join('');
+ ['playerTeam','teamA','teamB','eventTeam','manualTeam'].forEach(id=>document.getElementById(id).innerHTML=opts);
+ standings.innerHTML='<table><tr><th>Team</th><th>P</th><th>W</th><th>L</th><th>Pts</th><th>Diff</th></tr>'+state.standings.map(x=>`<tr><td>${esc(x.team)}</td><td>${x.played}</td><td>${x.won}</td><td>${x.lost}</td><td><b>${x.points}</b></td><td>${x.score_diff}</td></tr>`).join('')+'</table>';
+ leaderboard.innerHTML='<table><tr><th>Player</th><th>Team</th><th>Raid</th><th>Tackle</th><th>Total</th></tr>'+state.leaderboard.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.team)}</td><td>${x.raid_points}</td><td>${x.tackle_points}</td><td><b>${x.total_points}</b></td></tr>`).join('')+'</table>';
+ players.innerHTML='<table><tr><th>ID</th><th>Name</th><th>Team</th><th>Role</th><th>Jersey</th></tr>'+state.players.map(p=>`<tr><td>${p.id}</td><td>${esc(p.name)}</td><td>${esc(p.team)}</td><td>${esc(p.role)}</td><td>${esc(p.jersey)}</td></tr>`).join('')+'</table>';
+}
+async function api(path,body){
+ const token=document.getElementById('token').value;
+ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Admin-Token':token},body:JSON.stringify(body)});
+ const d=await r.json();if(!r.ok)throw new Error(d.detail||'Request failed');return d;
+}
+async function act(fn){try{await fn();alert('Success!');await load();}catch(e){alert('Error: '+e.message);}}
+function addTeam(){return act(()=>api('/api/teams',{name:teamName.value,captain:captain.value}));}
+function addPlayer(){return act(()=>api('/api/players',{name:playerName.value,team_id:+playerTeam.value,jersey:jersey.value,role:role.value}));}
+function createMatch(){return act(()=>api('/api/matches',{team_a:+teamA.value,team_b:+teamB.value,start_time:matchTime.value||'To be announced'}));}
+function recordEvent(){return act(()=>api('/api/events',{match_id:+eventMatch.value,team_id:+eventTeam.value,event_type:eventType.value,points:+eventPoints.value,player_id:eventPlayer.value?+eventPlayer.value:null,note:eventNote.value}));}
+function manualScore(){return act(()=>api('/api/manual-score',{match_id:+manualMatch.value,team_id:+manualTeam.value,points:+manualPoints.value,reason:manualReason.value}));}
+function startMatch(){return act(()=>api('/api/matches/'+(+controlMatch.value)+'/start',{}));}
+function finishMatch(){return act(()=>api('/api/matches/'+(+controlMatch.value)+'/finish',{}));}
+load();setInterval(load,5000);
+</script></body></html>"""
+
+async def run_web():
+    config = uvicorn.Config(app, host=WEB_HOST, port=WEB_PORT, log_level="info")
+    server = uvicorn.Server(config)
+    await server.serve()
+
+async def main():
+    init_db()
+    await asyncio.gather(bot.start(TOKEN), run_web())
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Tournament system stopped.")
