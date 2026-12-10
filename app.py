@@ -1,4 +1,4 @@
-import os
+import streamlit as st
 import asyncio
 import sqlite3
 from datetime import datetime, timezone
@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 load_dotenv()
-TOKEN = os.getenv("DISCORD_TOKEN", "")
+TOKEN = st.secrets("DISCORD_TOKEN", "")
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "change-this-to-a-long-random-secret")
 WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1")
 WEB_PORT = int(os.getenv("WEB_PORT", "8000"))
