@@ -14,10 +14,23 @@ from pydantic import BaseModel, Field
 import uvicorn
 
 load_dotenv()
-TOKEN = os.getenv("DISCORD_TOKEN", "")
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "change-this-to-a-long-random-secret")
-WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1")
-WEB_PORT = int(os.getenv("WEB_PORT", "8000"))
+
+def get_config_value(key, default=""):
+    """Read config from environment/.env, then Streamlit Cloud Secrets."""
+    value = os.getenv(key)
+    if value not in (None, ""):
+        return value
+    try:
+        import streamlit as st
+        value = st.secrets.get(key, default)
+        return str(value) if value is not None else default
+    except Exception:
+        return default
+
+TOKEN = get_config_value("DISCORD_TOKEN", "")
+ADMIN_TOKEN = get_config_value("ADMIN_TOKEN", "change-this-to-a-long-random-secret")
+WEB_HOST = get_config_value("WEB_HOST", "127.0.0.1")
+WEB_PORT = int(get_config_value("WEB_PORT", "8000"))
 DB_PATH = os.path.join("data", "tournament.db")
 
 if not TOKEN:
